@@ -63,6 +63,22 @@ anywhere; only the BTC price is real, and it needs a BTC view open:
 Rex's Lua block API is experimental and undocumented; this was written against
 1.1.0-preview.3.
 
+## Pixel chart
+
+`experiments/pixel-chart` is the chart as a small terminal program: candles drawn
+as real pixels, with drag, scroll to zoom and a crosshair, and the order book and
+trades as text beside it. It shows a view from the daemon, so it follows the same
+changes. It needs a terminal with the Kitty graphics protocol and has only been
+tried in Rex.
+
+    cd experiments/pixel-chart
+    cargo run --release -- eth
+
+Drag to pan, scroll to zoom, drag an axis to stretch it, `[ ]` for the interval,
+`g` for the book's price step, `0` for live, `q` to quit. Its candle geometry
+follows TradingView's [Lightweight Charts](https://github.com/tradingview/lightweight-charts)
+(Apache-2.0).
+
 ## Layout
 
 - `src/model.rs`: venue-neutral types

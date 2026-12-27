@@ -1,0 +1,15 @@
+[package]
+name = "pixel-chart"
+version = "0.1.0"
+edition = "2024"
+description = "Experiment: a mouse-driven candle chart drawn as pixels in a terminal."
+
+[workspace]
+
+[dependencies]
+base64 = "0.22"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+fontdue = "0.9"
+libc = "0.2"
+serde_json = "1"
+tiny-skia = "0.11"
