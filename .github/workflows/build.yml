@@ -58,7 +58,8 @@ jobs:
             tar -czf dist/opentrade-${{ matrix.name }}.tar.gz -C target/release opentrade
           fi
       # The same download and checks that a user's setup makes. On a Mac, /bin/bash
-      # is the old one that users have.
+      # is the old one that users have. There is no Rex here, so it installs just the
+      # command.
       - name: Try the setup script
         if: runner.os != 'Windows'
         run: |
@@ -66,8 +67,8 @@ jobs:
           (cd dist && shasum -a 256 -- *) > "$RUNNER_TEMP/SHA256SUMS"
           export HOME="$RUNNER_TEMP/home" OPENTRADE_DOWNLOADS="file://$RUNNER_TEMP"
           mkdir "$HOME"
-          /bin/bash ./setup-terminal.sh --check --cli-only
-          /bin/bash ./setup-terminal.sh --cli-only
+          /bin/bash ./setup-terminal.sh --check
+          /bin/bash ./setup-terminal.sh
           /bin/bash ./setup-terminal.sh --uninstall
       - uses: actions/upload-artifact@v4
         with:

@@ -11,15 +11,16 @@ When asked to install or set up OpenTrade:
 1. Run `./setup-terminal.sh --check`. It changes nothing and says what is missing.
 2. If something is missing, pass on the fix it prints. Restarting the Rex server
    ends every running program, maybe including you, so leave that to the user.
-3. Say what setup will change: it installs `~/.cargo/bin/opentrade`, starts a
+3. Say what setup will change. In Rex, it installs `~/.cargo/bin/opentrade`, starts a
    background daemon, adds a pretend-money account and a BTC chart, and adds one
    line to `~/.config/rex/init.lua` after saving a copy.
 4. Run `./setup-terminal.sh`. If it has to build, allow ten minutes.
 5. Check with `~/.cargo/bin/opentrade quote BTC`, then tell them `h` in the chart
    lists its keys.
 
-Without Rex, or on Linux, use `./setup-terminal.sh --cli-only`. On Windows, follow
-the README. `./setup-terminal.sh --uninstall` undoes the setup.
+The panes only work in the Rex terminal. Anywhere else, setup warns about that and
+installs just the command; pass the warning on. On Windows, follow the README.
+`./setup-terminal.sh --uninstall` undoes the setup.
 
 ## Money and keys
 

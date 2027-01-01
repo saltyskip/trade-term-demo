@@ -23,12 +23,15 @@ Either way you get a live BTC chart and an account with pretend money. Add
 it. It downloads the program if there is a release for this version, and otherwise
 builds it, which needs [Rust](https://rustup.rs).
 
+The panes only work in Rex. In any other terminal, the script says so and installs
+just the command.
+
 ### Just the command
 
 The command works without Rex. There are downloads for Apple Silicon Macs, Linux
 and Windows; Intel Macs have to build it.
 
-Mac and Linux:
+Mac and Linux, where `--cli-only` is only needed inside Rex:
 
     ./setup-terminal.sh --cli-only
 

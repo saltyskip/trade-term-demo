@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Installs OpenTrade, connects it to Rex and opens the panes.
-# Run it from a Rex pane on your Mac. It is safe to run again, e.g. after an update.
+# Run it from a Rex pane on your Mac; elsewhere it installs just the command. It is safe to run again, e.g. after an update.
 # Written for the bash 3.2 that macOS ships.
 set -euo pipefail
 
@@ -9,10 +9,11 @@ usage() {
 Usage: ./setup-terminal.sh [option]
 
 Installs OpenTrade with a pretend-money account and a BTC chart, and opens
-them in Rex. Safe to run again.
+them in Rex. In any other terminal it installs just the command, since the
+panes need Rex. Safe to run again.
 
   --check        say what is ready and what is missing, and change nothing
-  --cli-only     install just the command, without Rex (also works on Linux)
+  --cli-only     install just the command, even in Rex
   --from-source  build with Rust, even if there is a download for this computer
   --uninstall    take out the program and the Rex plugin; keeps your accounts
                  and views in ~/.opentrade
@@ -116,11 +117,6 @@ problem='' fix=''
 
 check_rex() {
   problem='' fix=''
-  if ! command -v rex >/dev/null; then
-    problem="the rex command was not found"
-    fix="Run this from a Rex pane. Rex is at https://www.superlogical.com/rex; without it, use --cli-only."
-    return 1
-  fi
   # The server draws the panes, and can be older than the command until it restarts.
   rex_version="$(rex version 2>/dev/null | first_version)"
   server_version="$(rex server status 2>/dev/null | grep -i '^version' | first_version || true)"
@@ -257,9 +253,19 @@ open_panes() {
 
 # The three things this can do -----------------------------------------------------
 
+no_rex=''
+if [ "$mode" != uninstall ] && [ -z "$cli_only" ] && ! command -v rex >/dev/null; then
+  no_rex=1 cli_only=1
+fi
+warn_no_rex() {
+  note "Rex was not found, so this is just the opentrade command, without the chart panes."
+  echo "    For those, run this again in the Rex terminal: https://www.superlogical.com/rex"
+}
+
 if [ "$mode" = check ]; then
   printf '\n%sOpenTrade %s%s: what is ready\n\n' "$bold" "$version" "$reset"
   missing=''
+  [ -z "$no_rex" ] || warn_no_rex
   if [ -z "$cli_only" ]; then
     if check_rex; then ok "Rex $rex_version"; else bad "$problem"; echo "    $fix"; missing=1; fi
     if ! check_link; then bad "$problem"; echo "    $fix"; missing=1; fi
@@ -282,7 +288,7 @@ if [ "$mode" = check ]; then
     printf '\nFix the lines marked ✗, then run this again.\n'
     exit 1
   fi
-  printf '\nNothing is in the way. Run ./setup-terminal.sh%s to set it up.\n' "${cli_only:+ --cli-only}"
+  printf '\nNothing is in the way. Run the same command without --check to set it up.\n'
   exit
 fi
 
@@ -305,13 +311,12 @@ fi
 printf '\n%sSetting up OpenTrade %s%s\n\n' "$bold" "$version" "$reset"
 
 # Everything that could be missing or in the way, before anything is changed.
+[ -z "$no_rex" ] || warn_no_rex
 if [ -z "$cli_only" ]; then
   if ! check_rex; then
-    if command -v rex >/dev/null; then
-      remove_line
-      copies="$(list_copies)"
-      [ -z "$copies" ] || printf '\nCopies of Rex on this Mac:\n%s\n' "$copies"
-    fi
+    remove_line
+    copies="$(list_copies)"
+    [ -z "$copies" ] || printf '\nCopies of Rex on this Mac:\n%s\n' "$copies"
     die "$problem" "$fix"
   fi
   check_link || die "$problem" "$fix"
@@ -354,6 +359,8 @@ if [ -n "$cli_only" ]; then
   printf '\n%sDone.%s Try:\n\n  opentrade quote BTC\n  opentrade buy BTC --usd 50 --preview\n  opentrade --help\n' "$bold" "$reset"
   # shellcheck disable=SC2016  # for the user to paste
   [ -n "$on_path" ] || printf '\nFirst add it to your PATH:  export PATH="$HOME/.cargo/bin:$PATH"\n'
+  # Again, because a build can scroll the first one away.
+  if [ -n "$no_rex" ]; then echo; warn_no_rex; fi
   exit
 fi
 
