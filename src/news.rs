@@ -2,6 +2,7 @@
 //! Yahoo Finance by ticker, and a Google News search for markets without one. They run minutes behind, or more. Each market is
 //! polled once however many clients want it, and only while one does.
 use crate::model::{Article, News};
+use crate::venues::base_asset;
 use anyhow::{Context, Result, ensure};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
@@ -78,6 +79,7 @@ impl Headlines {
 
 fn client() -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
+        .use_rustls_tls()
         .user_agent("Mozilla/5.0 (compatible; rss-reader)")
         .timeout(Duration::from_secs(15))
         .build()?)
@@ -85,6 +87,7 @@ fn client() -> Result<reqwest::Client> {
 
 /// The feed for one market alone.
 fn feed(market: &str) -> String {
+    let market = base_asset(market);
     let known = NAMES.iter().find(|(ticker, ..)| *ticker == market);
     let search = known.map_or_else(|| format!("{market} crypto when:2d"), |(_, name, _)| format!("{name} when:2d"));
     let url = match known.and_then(|(_, _, symbol)| *symbol) {
@@ -123,6 +126,7 @@ async fn latest(client: &reqwest::Client, published: &Published) -> Vec<Article>
 
 /// The stories whose headline names a market.
 fn about(market: &str, articles: &[Article]) -> Vec<Article> {
+    let market = base_asset(market);
     let name = NAMES.iter().find(|(ticker, ..)| *ticker == market).map_or(market, |(_, name, _)| name);
     // Tickers only count in capitals: "hype" is also a word.
     let names_it = |title: &str| {

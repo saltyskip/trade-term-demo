@@ -4,6 +4,7 @@
 use crate::model::Interval;
 use rust_decimal::Decimal;
 use crate::protocol::home;
+use crate::venues::canonical;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -91,11 +92,12 @@ impl Store {
         self.views.borrow().values().cloned().collect()
     }
 
-    pub fn create(&self, view: View) -> Result<View> {
+    pub fn create(&self, mut view: View) -> Result<View> {
         self.edit(|views| {
             ensure!(!views.contains_key(&view.id), "view {:?} already exists", view.id);
             let ok = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
             ensure!(!view.id.is_empty() && view.id.chars().all(ok), "a view ID is letters, digits, - and _");
+            tidy(&mut view);
             validate(&view)?;
             views.insert(view.id.clone(), view.clone());
             Ok(view)
@@ -112,6 +114,7 @@ impl Store {
             view.grouping = change.grouping.unwrap_or(view.grouping);
             view.levels = change.levels.unwrap_or(view.levels);
             view.compare = change.compare.unwrap_or(view.compare);
+            tidy(&mut view);
             validate(&view)?;
             views.insert(id.into(), view.clone());
             Ok(view)
@@ -143,7 +146,17 @@ impl Store {
     }
 }
 
+fn tidy(view: &mut View) {
+    for market in view.markets.iter_mut().chain(&mut view.compare) {
+        *market = canonical(market);
+    }
+}
+
 fn validate(view: &View) -> Result<()> {
+    for market in view.markets.iter().chain(&view.compare) {
+        let venue = market.split_once(':').map(|(venue, _)| venue);
+        ensure!(matches!(venue, None | Some("binance" | "coinbase")), "no venue {:?}; use binance:BTC-USDT, coinbase:BTC-USD or a bare Hyperliquid ticker", venue.unwrap_or_default());
+    }
     ensure!(!view.markets.is_empty(), "a view needs at least one market");
     ensure!(view.markets.len() <= 50, "a view shows at most 50 markets");
     for indicator in &view.indicators {

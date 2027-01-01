@@ -151,11 +151,25 @@ local trades = {}    -- recent trades, oldest first, by market
 -- Candles, by "MARKET interval": { list, version, interval, cache }. The version
 -- goes up with every change, so work derived from the list can be kept.
 local series = {}
+local views_version, last_error = 0, nil -- how a method learns what became of its change
 local connection, problem, notice, notice_until
+local looks = {}     -- balances and open orders, by account
+local replies = {}   -- answers to `ask`, by tag; false while waiting
+local last_tag = 0
 local supervising = false
 
 local function series_key(market, interval) return market .. " " .. interval end
 local function view_of(pane) return views and pane.state.view and views[pane.state.view] end
+
+-- Rex calls wait, which the callback that receives data can't, so this is put off.
+local function retitle(pane)
+  local view = view_of(pane)
+  local title = view and table.concat(view.markets, " ") .. " " .. (view.kind == "candles" and view.interval or view.kind)
+  if title and pane.titled ~= title then
+    pane.titled = title
+    pane:after(0, function(p) p:set_title(title) end)
+  end
+end
 
 local function redraw(market)
   for _, pane in pairs(panes) do
@@ -212,7 +226,12 @@ local function receive(line)
   local message = rex.json.decode(line)
   if not message then return end
   problem = nil
-  if message.type == "market" then
+  if type(message.tag) == "number" and replies[message.tag] ~= nil then
+    replies[message.tag] = message
+  elseif message.type == "account" then
+    looks[message.account.name] = message
+    redraw()
+  elseif message.type == "market" then
     markets[message.market] = message
     redraw(message.market)
   elseif message.type == "candles" then
@@ -230,8 +249,11 @@ local function receive(line)
   elseif message.type == "views" then
     views = {}
     for _, view in ipairs(message.views) do views[view.id] = view end
+    views_version = views_version + 1
+    for _, pane in pairs(panes) do retitle(pane) end
     redraw()
   elseif message.type == "error" then
+    last_error = message.message
     notice, notice_until = message.message, rex.time.monotonic() + 6
     redraw()
   end
@@ -245,6 +267,23 @@ local function send_open()
   local ids = {}
   for _, pane in pairs(panes) do ids[#ids + 1] = pane.state.view end
   send{ op = "open", views = rex.json.array(ids) }
+end
+
+-- Sends a request and waits for its answer. Only for a pane's own callbacks,
+-- which hold up nothing but that pane.
+local function ask(request)
+  if not connection then return nil, "not connected" end
+  last_tag = last_tag + 1
+  local tag = last_tag
+  request.tag, replies[tag] = tag, false
+  send(request)
+  local give_up = rex.time.monotonic() + 30
+  while not replies[tag] and connection and rex.time.monotonic() < give_up do rex.sleep(0.05) end
+  local reply = replies[tag]
+  replies[tag] = nil
+  if not reply then return nil, "no answer" end
+  if reply.type == "error" then return nil, reply.message end
+  return reply
 end
 
 local function change(view, fields) send{ op = "view_change", id = view.id, change = fields } end
@@ -274,6 +313,9 @@ local function supervise()
     if command then
       connection = command
       send_open()
+      for _, pane in pairs(panes) do
+        if pane.state.account then send{ op = "account", name = pane.state.account } end
+      end
       local result = command:wait()
       connection = nil
       err = (result.stderr or ""):match("Error: ([^\n]+)")
@@ -435,17 +477,18 @@ end
 -- Chart -----------------------------------------------------------------------
 
 -- Each cell is two halves, and each half is body (b), wick (w) or empty (_).
-local THIN = { bb = "┃", ww = "│", wb = "╽", bw = "╿", b_ = "╹", _b = "╻", w_ = "╵", _w = "╷" }
-local THICK = { bb = "█", ww = "│", wb = "▄", bw = "▀", b_ = "▀", _b = "▄", w_ = "╵", _w = "╷" }
+local GLYPHS = { bb = "█", ww = "│", wb = "▄", bw = "▀", b_ = "▀", _b = "▄", w_ = "╵", _w = "╷" }
 -- Candles per bar, columns per bar, and how far a body reaches from its middle.
+-- There is always a gap between bars: without one, bodies and wicks look alike.
 local ZOOMS = {
-  { size = 8, step = 1, reach = 0, glyphs = THIN }, { size = 4, step = 1, reach = 0, glyphs = THIN },
-  { size = 2, step = 1, reach = 0, glyphs = THIN }, { size = 1, step = 1, reach = 0, glyphs = THIN },
-  { size = 1, step = 2, reach = 0, glyphs = THICK }, { size = 1, step = 4, reach = 1, glyphs = THICK },
-  { size = 1, step = 6, reach = 2, glyphs = THICK },
+  { size = 16, step = 2, reach = 0 }, { size = 8, step = 2, reach = 0 }, { size = 4, step = 2, reach = 0 },
+  { size = 2, step = 2, reach = 0 }, { size = 1, step = 2, reach = 0 }, { size = 1, step = 4, reach = 1 },
+  { size = 1, step = 6, reach = 2 },
 }
 local DEFAULT_ZOOM = 5
-local function zoom_of(pane) return ZOOMS[pane.zoom or DEFAULT_ZOOM] end
+-- `pane.fit` is the furthest out that still fills the chart, `pane.zoom` what was asked for.
+local function zoom_level(pane) return max(pane.zoom or DEFAULT_ZOOM, pane.fit or 1) end
+local function zoom_of(pane) return ZOOMS[zoom_level(pane)] end
 
 local function tick_step(range, count)
   local raw = range / max(1, count)
@@ -510,11 +553,14 @@ local function draw_chart(frame, pane, view, market)
     return
   end
   if frame.height < 5 or frame.width < 24 then return end
+  local decimals = decimals_for(entry.list[#entry.list].c)
+  local width, height = frame.width - #fixed(entry.list[#entry.list].h, decimals) - 2, frame.height - 1
+  -- A market with a short history would leave most of a zoomed out chart empty.
+  pane.fit = 1
+  while pane.fit < #ZOOMS and #entry.list / ZOOMS[pane.fit].size * ZOOMS[pane.fit].step < width - 1 do pane.fit = pane.fit + 1 end
   local zoom = zoom_of(pane)
   local items = grouped(entry, zoom.size)
   local newest = items[#items]
-  local decimals = decimals_for(newest.c)
-  local width, height = frame.width - #fixed(newest.h, decimals) - 2, frame.height - 1
   local c = canvas(frame.width, frame.height)
 
   -- Rows: price, volume, then a panel for each oscillator.
@@ -574,6 +620,8 @@ local function draw_chart(frame, pane, view, market)
   local pad = max((high - low) * 0.04, high * 1e-6)
   low, high = low - pad, high + pad
   pane.row_value = (high - low) / plot_height
+  -- What the mouse needs to tell which candle and price it is on.
+  pane.plot = { width = width, height = plot_height, first = first, last = last, step = zoom.step, reach = zoom.reach, high = high }
   local function depth(p) return (high - p) / (high - low) end
   local function row(p) return min(plot_height, floor(depth(p) * plot_height) + 1) end
   local function inside(p) return p and p > low and p < high end
@@ -647,11 +695,11 @@ local function draw_chart(frame, pane, view, market)
 
   -- Lines at prices that matter: yesterday's range, then your own levels.
   local rising = newest.c >= newest.o
-  local day_high, day_low = yesterday_range(market)
+  local day_high, day_low
+  if view.interval ~= "1d" then day_high, day_low = yesterday_range(market) end
   for _, line in ipairs{ { day_high, "yesterday high" }, { day_low, "yesterday low" } } do
     if inside(line[1]) then
       across(row(line[1]), "╌", day_line)
-      put_text(c, width - #line[2], row(line[1]), line[2], dim)
     end
   end
   if inside(newest.c) then across(row(newest.c), "┈", rising and up_soft or down_soft) end
@@ -673,8 +721,8 @@ local function draw_chart(frame, pane, view, market)
     end
     for y = floor(wick_top / 2), min(plot_height - 1, floor((wick_bottom - 1) / 2)) do
       local upper, lower = part(y * 2), part(y * 2 + 1)
-      put(c, x, y + 1, zoom.glyphs[upper .. lower], paint)
-      local side = zoom.glyphs[(upper == "b" and "b" or "_") .. (lower == "b" and "b" or "_")]
+      put(c, x, y + 1, GLYPHS[upper .. lower], paint)
+      local side = GLYPHS[(upper == "b" and "b" or "_") .. (lower == "b" and "b" or "_")]
       for d = 1, side and zoom.reach or 0 do
         put(c, x - d, y + 1, side, paint)
         put(c, x + d, y + 1, side, paint)
@@ -744,6 +792,9 @@ local function draw_chart(frame, pane, view, market)
   end
 
   -- Labels go on top of everything.
+  for _, line in ipairs{ { day_high, "yesterday high" }, { day_low, "yesterday low" } } do
+    if inside(line[1]) then put_text(c, 2, row(line[1]), " " .. line[2] .. " ", dim) end
+  end
   for _, level in ipairs(view.levels) do
     local p = tonumber(level.price)
     if inside(p) then
@@ -851,7 +902,8 @@ end
 
 -- The book as a ladder: asks above, bids below, best prices in the middle. The
 -- shading is the running total, and sizes far above the usual are bold.
-local function draw_ladder(frame, data, view)
+-- `left` and `top` are where the frame starts in its pane, for clicks.
+local function draw_ladder(frame, data, view, pane, left, top)
   local book, grouping = data, view.grouping
   if grouping > 1 then
     book = books[data.market .. " " .. grouping]
@@ -893,11 +945,14 @@ local function draw_ladder(frame, data, view)
     -- The bar grows from the right, under the totals.
     frame:print(1, y, (is_large and paint_bold or paint)(text:sub(1, cut)), (is_large and shade_bold or shade)(text:sub(cut + 1)))
   end
+  pane.ladder = { left = left, right = left + width }
   local step = grouping > 1 and string.format("  ×%d", grouping) or ""
   frame:print(1, 1, dim(string.format("%-" .. price_width .. "s%" .. size_width .. "s%" .. total_width .. "s", "price" .. step, "size", "total")))
   for i = 1, rows do
     line(rows - i + 2, asks[i], down_row, down_row_bold, down, down_bold)
     line(rows + 2 + i, bids[i], up_row, up_row_bold, up, up_bold)
+    pane.ladder[top + rows - i + 2] = { side = "sell", price = asks[i].price }
+    pane.ladder[top + rows + 2 + i] = { side = "buy", price = bids[i].price }
   end
   local spread = tonumber(data.asks[1].price) - tonumber(data.bids[1].price)
   local change_paint = change_24h(data)
@@ -954,9 +1009,9 @@ local function draw_market_view(pane, body, view, data)
     local d = decimals_for(high)
     spans = { dim("24h high "), fixed(high, d), dim("  low "), fixed(low, d), "  " }
   end
-  for _, span in ipairs{ dim("vol $"), compact(tonumber(stats.day_volume_usd)), dim("  OI $"), compact(interest and interest * mid) } do
-    spans[#spans + 1] = span
-  end
+  spans[#spans + 1], spans[#spans + 2] = dim("vol $"), compact(tonumber(stats.day_volume_usd))
+  -- Spot markets have none.
+  if interest then spans[#spans + 1], spans[#spans + 2] = dim("  OI $"), compact(interest * mid) end
   if funding and stats.next_funding_ms then
     local left = max(0, stats.next_funding_ms / 1000 - rex.time.now())
     spans[#spans + 1] = dim("  funding ")
@@ -972,7 +1027,7 @@ local function draw_market_view(pane, body, view, data)
     chart, side = rest:cut_right(35)
     local _, column = side:cut_left(2)
     local ladder, tape = column:cut_top(min(43, floor(column.height * 0.6)))
-    draw_ladder(ladder, data, view)
+    draw_ladder(ladder, data, view, pane, body.width - ladder.width, 3)
     draw_tape(tape, data.market)
   else
     local bottom
@@ -980,10 +1035,10 @@ local function draw_market_view(pane, body, view, data)
     if bottom.width >= 56 then
       local left, right = bottom:cut_left(floor(bottom.width / 2) - 1)
       local _, tape = right:cut_left(2)
-      draw_ladder(left, data, view)
+      draw_ladder(left, data, view, pane, 0, 3 + chart.height)
       draw_tape(tape, data.market)
     else
-      draw_ladder(bottom, data, view)
+      draw_ladder(bottom, data, view, pane, 0, 3 + chart.height)
     end
   end
   draw_bar_row(body, 3, draw_chart(chart, pane, view, data.market))
@@ -1141,6 +1196,7 @@ local function draw_news_view(pane, body, view)
   local source_width = body.width >= 80 and 20 or 0
   for y = 1, min(room, #stories - top) do
     local story, chosen = stories[top + y], top + y == pane.pick
+    pane.rows[y + 1] = top + y
     local minutes = max(0, floor(rex.time.now() / 60 - story.t / 60000))
     local age = minutes < 60 and minutes .. "m" or minutes < 1440 and floor(minutes / 60) .. "h" or floor(minutes / 1440) .. "d"
     local title_width = max(1, body.width - 7 - ticker_width - source_width)
@@ -1174,6 +1230,7 @@ local function draw_picker(pane, body)
   for i, id in ipairs(ids) do
     local view = views[id]
     local line = string.format("%-16s %-10s %-4s %s", id, view.kind, view.interval, table.concat(view.markets, " "))
+    pane.rows[i + 2] = i
     body:print(1, i + 2, i == pane.pick and bold("› " .. line) or dim("  " .. line))
   end
 end
@@ -1183,7 +1240,8 @@ end
 local function attach(pane, id)
   pane.state.view = id
   pane.cursor, pane.cursor_p, pane.right_t = nil, nil, nil
-  pane:set_title(id or "OpenTrade")
+  pane.titled = nil
+  if view_of(pane) then retitle(pane) else pane:set_title(id or "OpenTrade") end
   send_open()
   pane:redraw()
 end
@@ -1244,7 +1302,12 @@ end
 
 local function step_zoom(by)
   return function(pane)
-    pane.zoom = max(1, min(#ZOOMS, (pane.zoom or DEFAULT_ZOOM) + by))
+    pane.zoom = max(1, min(#ZOOMS, zoom_level(pane) + by))
+    local view, entry = chart_of(pane)
+    -- Everything loaded is already in sight, so the chart zooms out once there is more.
+    if by < 0 and entry and #entry.list > 0 and pane.zoom < (pane.fit or 1) then
+      load_history(view, entry, entry.list[1].t - 1000 * MINUTES[view.interval] * 60000)
+    end
     pane:redraw()
   end
 end
@@ -1301,6 +1364,200 @@ local function parse_time(text)
   return os.time(at)
 end
 
+-- Orders ----------------------------------------------------------------------
+
+-- "100" or "$100" is dollars, "0.5 btc" a size, and "@ 60000" a price to wait for.
+local function parse_amount(text, base)
+  local amount, unit, limit = text:match("^%s*%$?%s*([%d%.]+)%s*(%a*)%s*(.-)%s*$")
+  if not tonumber(amount) then return end
+  if limit ~= "" then
+    limit = limit:match("^@%s*%$?([%d%.]+)$")
+    if not tonumber(limit) then return end
+  else
+    limit = nil
+  end
+  if unit == "" or unit:lower() == "usd" then return { usd = amount, limit = limit } end
+  if unit:lower() == base:lower() then return { size = amount, limit = limit } end
+end
+
+local function money(mode) return mode == "live" and "REAL MONEY" or mode == "test" and "test system" or "paper" end
+
+-- A bare name is a Hyperliquid perpetual.
+local function split_market(market)
+  local venue, symbol = market:match("^(%a+):(.+)$")
+  return venue or "hyperliquid", symbol or market, (symbol or market):match("^[^-]+")
+end
+
+-- The accounts that can trade on a venue: names, and accounts by name.
+local function accounts_for(venue)
+  local listed, err = ask{ op = "accounts" }
+  if not listed then return nil, err end
+  local names, by_name = {}, {}
+  for _, account in ipairs(listed.accounts) do
+    if account.venue == venue then names[#names + 1], by_name[account.name] = account.name, account end
+  end
+  if #names == 0 then return nil, "no account: opentrade account add paper --venue " .. venue end
+  return names, by_name
+end
+
+local function describe(order, ticket)
+  local _, _, base = split_market(order.market)
+  return string.format("[%s] %s %s %s for $%s, %s %s", money(ticket.mode), order.side, ticket.size, base,
+    commas(ticket.value), ticket.rests and "waiting at" or "at about", commas(ticket.price))
+end
+
+-- Shows what an order would do now, and places it only if the person types yes.
+-- Returns the placed order, or nil and what happened instead.
+local function confirm(pane, order)
+  local preview, refused = ask{ op = "preview", order = order }
+  if not preview then warn_user(refused) return nil, refused end
+  local sure = pane:input{ title = describe(order, preview.ticket) .. ". Type yes" }
+  if type(sure) ~= "string" or sure:lower() ~= "yes" then
+    warn_user("nothing was ordered")
+    return nil, "declined"
+  end
+  local placed, failed = ask{ op = "place", order = order }
+  if failed == "no answer" or failed == "not connected" then failed = "no answer: check the account before trying again" end
+  if placed then
+    local o = placed.order
+    local _, _, base = split_market(order.market)
+    warn_user(string.format("%s %s: %s, %s of %s filled%s", order.side, base, o.status, o.filled, o.size,
+      type(o.average) == "string" and " at " .. commas(o.average) or ""))
+  else
+    warn_user(failed)
+  end
+  send{ op = "account", name = order.account }
+  return placed and placed.order, failed
+end
+
+-- `at` is a price to offer as the limit.
+local function trade(side, at)
+  return function(pane)
+    local view = view_of(pane)
+    if not view or view.kind == "watchlist" or view.kind == "news" then return end
+    local market = view.markets[1]
+    local venue, symbol, base = split_market(market)
+    local names, by_name = accounts_for(venue)
+    if not names then return warn_user(by_name) end
+    local name = names[1]
+    if #names > 1 then name = pane:input{ title = "Account: " .. table.concat(names, ", ") } end
+    if type(name) ~= "string" or name == "" then return end
+    if not by_name[name] then return warn_user("no " .. venue .. " account called " .. name) end
+
+    local answer = pane:input{ title = side .. " " .. symbol .. " on " .. name .. ": 100, 0.5 " .. base:lower() .. " or 100 @ price",
+      text = at and "100 @ " .. at or nil }
+    if type(answer) ~= "string" or answer == "" then return end
+    local order = parse_amount(answer, base)
+    if not order then return warn_user("didn't understand " .. answer) end
+    order.account, order.market, order.side = name, market, side
+    confirm(pane, order)
+  end
+end
+
+-- An agent's suggestion waits in `pane.proposal` until the person answers it.
+local function waiting(pane) return pane.proposal and pane.proposal.status == "waiting" and pane.proposal end
+
+local function propose(pane, args)
+  local view = view_of(pane)
+  if not view or view.kind == "watchlist" or view.kind == "news" then return nil, "this pane doesn't show one market" end
+  if args.side ~= "buy" and args.side ~= "sell" then return nil, "side must be buy or sell" end
+  if waiting(pane) then return nil, "another suggestion is still waiting for an answer" end
+  local market = view.markets[1]
+  local venue, _, base = split_market(market)
+  local order = parse_amount(args.amount, base)
+  if not order then return nil, 'amount must look like "100", "0.5 ' .. base:lower() .. '" or "100 @ 60000"' end
+  local names, by_name = accounts_for(venue)
+  if not names then return nil, by_name end
+  local name = args.account or #names == 1 and names[1]
+  if not name then return nil, "say which account: " .. table.concat(names, ", ") end
+  if not by_name[name] then return nil, "no " .. venue .. " account called " .. name end
+  order.account, order.market, order.side = name, market, args.side
+  local preview, refused = ask{ op = "preview", order = order }
+  if not preview then return nil, refused end
+  -- Looking the order up took a moment, in which another may have come in.
+  if waiting(pane) then return nil, "another suggestion is still waiting for an answer" end
+  local text = describe(order, preview.ticket)
+  pane.proposal = { status = "waiting", order = order, text = text }
+  pane:redraw()
+  return { status = "waiting", order = text }
+end
+
+local function answer_proposal(yes)
+  return function(pane)
+    local proposal = waiting(pane)
+    if not proposal then return end
+    if yes then
+      proposal.status = "reviewing"
+      local placed, why = confirm(pane, proposal.order)
+      proposal.status, proposal.id = placed and placed.status or why, placed and placed.id
+    else
+      proposal.status = "declined"
+    end
+    pane:redraw()
+  end
+end
+
+local function dollars(text)
+  local n = tonumber(text)
+  return n and "$" .. fixed(n, n % 1 == 0 and 0 or 2) or "–"
+end
+
+-- Cash to the cent, and anything else to no more digits than are of use.
+local function amount_text(text, asset)
+  local n = tonumber(text)
+  if not n then return "–" end
+  if asset:match("^USD") then return fixed(n, 2) end
+  return #(text:match("%.(%d+)") or "") > 8 and fixed(n, 8) or commas(text)
+end
+
+local function draw_account(pane, body)
+  local name = pane.state.account
+  local look = looks[name]
+  if not look then return body:print(1, 1, bold(name or "No account"), "  ", dim(name and "loading…" or "press a to choose one")) end
+  local a, y, width = look.account, 1, body.width
+  local pad = rex.text.pad
+  local function line(...) if y <= body.height then body:print(1, y, ...) end y = y + 1 end
+  local function heading(text) y = y + 1 line(dim(text .. " " .. string.rep("─", max(0, min(width, 72) - #text - 1)))) end
+  line(bold(a.name), dim("  " .. a.venue .. "  "), (a.mode == "live" and warn or dim)(money(a.mode)))
+
+  -- How much of the day's limit is gone.
+  local used, limit = tonumber(a.used_today) or 0, tonumber(a.max_day) or 0
+  local share = limit > 0 and min(1, used / limit) or 0
+  local filled = round(share * 20)
+  line(dim("today  "), (share >= 0.8 and warn or up)(string.rep("━", filled)), grid(string.rep("━", 20 - filled)),
+    "  " .. dollars(a.used_today), dim(" of " .. dollars(a.max_day) .. ", " .. dollars(a.max_order) .. " per order"))
+
+  heading("balances")
+  if #look.balances == 0 then line(dim("nothing here yet")) end
+  for _, b in ipairs(look.balances) do
+    line(bold(pad(b.asset, 8)), pad(amount_text(b.free, b.asset), 16), tonumber(b.held) > 0 and dim(amount_text(b.held, b.asset) .. " held by orders") or "")
+  end
+
+  local positions = look.positions or {}
+  if a.venue == "hyperliquid" or #positions > 0 then
+    heading("positions")
+    if #positions == 0 then line(dim("none: press b or s in a chart to open one")) end
+    for _, p in ipairs(positions) do
+      local size, pnl = tonumber(p.size), tonumber(p.pnl)
+      line((size > 0 and up_bold or down_bold)(pad(size > 0 and "long" or "short", 8)),
+        pad(commas((p.size:gsub("^-", ""))) .. " " .. p.market, 16), dim("from "), pad(fixed(tonumber(p.entry), decimals_for(tonumber(p.entry))), 12),
+        pnl and (pnl >= 0 and up or down)(string.format("%+.2f", pnl)) or "",
+        type(p.liquidation) == "string" and dim("  liquidated at " .. commas(p.liquidation)) or "")
+    end
+  end
+
+  heading("open orders")
+  if #look.orders == 0 then return line(dim("none")) end
+  pane.pick = max(1, min(#look.orders, pane.pick or 1))
+  for i = max(1, pane.pick - max(0, body.height - y)), #look.orders do
+    if y > body.height then return end
+    local o = look.orders[i]
+    pane.rows[y] = i
+    line(i == pane.pick and bold("› ") or "  ", (o.side == "buy" and up or down)(pad(o.side, 6)),
+      pad(o.size .. " " .. o.market:match("[^:]+$"), 16), dim("at   "), pad(commas(o.price), 12), dim(o.filled .. " filled"))
+  end
+end
+
 local HELP = {
   { "m", "change market" }, { "[ ]", "shorter or longer candles" }, { "+ -", "zoom (also ↑ ↓)" },
   { "← →", "crosshair by candle, scrolling past the edge" }, { "↑ ↓", "crosshair by price" },
@@ -1308,8 +1565,129 @@ local HELP = {
   { "t", "go to a time: 14:30, 2026-12-01, 3d, 12h" },
   { "i", "indicators: ema:20 sma:50 bb:20 vwap vp rsi:14 macd" }, { "c", "compare with other markets" },
   { "l", "add or remove a level at the crosshair" }, { "g", "order book price step" },
-  { "v", "pick another view" }, { "esc", "put the crosshair away" },
+  { "b s", "buy or sell" }, { "y n", "review or dismiss an agent's order" }, { "v", "pick another view" }, { "esc", "put the crosshair away" },
+  { "mouse", "click: crosshair, or an order at a book price" }, { "", "drag: scroll · wheel: zoom" },
 }
+
+-- Mouse -----------------------------------------------------------------------
+
+-- Rex reports the mouse only while a button is down, so nothing happens on hover.
+local function view_mouse(pane, event)
+  local view, entry = chart_of(pane)
+  if event.kind == "wheel" then
+    if not event.dy or event.dy == 0 then return end
+    if view then
+      step_zoom(event.dy < 0 and 1 or -1)(pane)
+    else
+      pane.pick = (pane.pick or 1) + (event.dy < 0 and -1 or 1)
+      pane:redraw()
+    end
+    return
+  elseif event.button ~= "left" then
+    return
+  end
+
+  if event.kind == "press" then
+    pane.drag = nil
+    local chosen = pane.rows and pane.rows[event.y]
+    if chosen then
+      pane.pick = chosen
+      if not view_of(pane) then attach(pane, sorted_ids()[chosen]) end
+      return pane:redraw()
+    end
+    local ladder = pane.ladder
+    if view_of(pane) and ladder and event.x > ladder.left and event.x <= ladder.right and ladder[event.y] then
+      -- Joins the queue at that price: buying among the bids, selling among the asks.
+      return trade(ladder[event.y].side, ladder[event.y].price)(pane)
+    end
+    local plot = pane.plot
+    if entry and #entry.list > 0 and plot and event.y > 3 and event.x <= plot.width then
+      pane.drag = { x = event.x, last = plot.last }
+    end
+    return
+  end
+
+  -- A chart is drawn from the fourth row, below the headings.
+  local drag, plot = pane.drag, pane.plot
+  if not drag or not plot or not entry or #entry.list == 0 then return end
+  local items = grouped(entry, zoom_of(pane).size)
+  if event.kind == "move" and event.x ~= drag.x or drag.moved then
+    drag.moved = true
+    local right = max(1, min(#items, drag.last - round((event.x - drag.x) / plot.step)))
+    pane.cursor, pane.cursor_p = nil, nil
+    pane.right_t = right < #items and items[right].t or nil
+    load_if_near_start(pane, view, entry, items, right)
+  elseif event.kind == "release" then
+    local at = plot.last - round((plot.width - plot.reach - event.x) / plot.step)
+    if at >= plot.first and at <= plot.last and items[at] then
+      pane.cursor = items[at].t
+      pane.cursor_p = event.y - 3 <= plot.height and plot.high - (event.y - 3.5) * pane.row_value or nil
+    end
+  end
+  if event.kind == "release" then pane.drag = nil end
+  pane:redraw()
+end
+
+-- Methods ---------------------------------------------------------------------
+
+-- What a pane shows, for `rex block call`.
+local function report(pane)
+  local view = view_of(pane)
+  if not view then return nil, problem or "this pane shows no view" end
+  local data = markets[view.markets[1]]
+  local proposal = pane.proposal
+  return {
+    view = view.id, kind = view.kind, markets = view.markets, interval = view.interval, indicators = view.indicators, compare = view.compare,
+    price = data and data.mid, status = data and status_of(data) or "connecting",
+    suggestion = proposal and { status = proposal.status, order = proposal.text, id = proposal.id } or nil,
+  }
+end
+
+local function same(a, b)
+  return type(a) == "table" and table.concat(a, " ") == table.concat(b, " ") or a == b
+end
+
+-- Changes the view and waits to hear that it happened.
+local function set_view(pane, args)
+  local view = view_of(pane)
+  if not view then return nil, problem or "this pane shows no view" end
+  local list = view.kind == "watchlist" or view.kind == "news"
+  local fields = {}
+  if args.market then
+    local names = words(args.market)
+    if #names == 0 or not list and #names > 1 then return nil, list and "name at least one market" or "name one market" end
+    fields.markets = names
+    if not list and names[1] ~= view.markets[1] then fields.levels = rex.json.array{} end
+  end
+  fields.interval = args.interval
+  if args.indicators then fields.indicators = rex.json.array(words(args.indicators:lower())) end
+  if args.compare then fields.compare = rex.json.array(words(args.compare)) end
+  local before, give_up = views_version, rex.time.monotonic() + 5
+  if not connection then return nil, "not connected" end
+  last_error = nil
+  change(view, fields)
+  while views_version == before and not last_error and connection and rex.time.monotonic() < give_up do rex.sleep(0.05) end
+  if last_error then return nil, last_error end
+  local now = view_of(pane) or {}
+  for name, value in pairs(fields) do
+    if name ~= "levels" and not same(value, now[name] or {}) then return nil, "the view did not change" end
+  end
+  if fields.markets then pane.cursor, pane.cursor_p, pane.right_t = nil, nil, nil end
+  pane:redraw()
+  return report(pane)
+end
+
+
+local function keep_connected()
+  if supervising then return end
+  supervising = true
+  rex.after(0.01, supervise)
+end
+
+local function close(pane)
+  panes[pane.id] = nil
+  if next(panes) then send_open() elseif connection then connection:kill() end
+end
 
 rex.block_type{
   name        = "dev.opentrade.view",
@@ -1322,18 +1700,30 @@ rex.block_type{
     attach(pane, pane.state.view or pane.options.view)
     -- Ages and countdowns move even when no data does.
     pane:every(5, function() pane:redraw() end)
-    if not supervising then
-      supervising = true
-      rex.after(0.01, supervise)
-    end
+    keep_connected()
   end,
 
-  close = function(pane)
-    panes[pane.id] = nil
-    if next(panes) then send_open() elseif connection then connection:kill() end
-  end,
+  close = close,
+
+  on = { mouse = view_mouse },
+
+  -- For agents and scripts: rex block call -b BLOCK set '{"market":"ETH"}'
+  methods = {
+    get = { description = "What the pane shows, the price, and what became of a suggested order.", run = report },
+    set = {
+      description = "Changes what the pane shows. Lists are separated by spaces; an empty one clears it.",
+      args = { market = "string?", interval = "string?", indicators = "string?", compare = "string?" },
+      run = set_view,
+    },
+    suggest_order = {
+      description = 'Suggests an order in the pane\'s market, which is placed only if the person there accepts it. `amount` is "100" dollars, "0.5 btc", or "100 @ 60000" to wait for a price.',
+      args = { side = "string", amount = "string", account = "string?" },
+      run = propose,
+    },
+  },
 
   keys = {
+    y = answer_proposal(true), n = answer_proposal(false),
     m = function(pane)
       local view = view_of(pane)
       if not view then return end
@@ -1380,6 +1770,7 @@ rex.block_type{
       change(view, { levels = rex.json.array(levels) })
     end,
     v = function(pane) attach(pane, nil) end,
+    b = trade("buy"), s = trade("sell"),
     g = step_through("grouping", { 1, 2, 5, 10, 100, 1000 }, 1, true),
     ["["] = step_through("interval", INTERVALS, -1), ["]"] = step_through("interval", INTERVALS, 1),
     ["-"] = step_zoom(-1), ["+"] = step_zoom(1), ["="] = step_zoom(1),
@@ -1407,6 +1798,7 @@ rex.block_type{
   draw = function(pane, frame)
     local body, footer = frame:cut_bottom(1)
     local view = view_of(pane)
+    pane.rows, pane.ladder, pane.plot = {}, nil, nil
     if problem then
       body:print(1, 1, bold(pane.state.view or "OpenTrade"), "  ", down("✕ " .. problem))
       return
@@ -1415,11 +1807,13 @@ rex.block_type{
       return
     elseif notice and rex.time.monotonic() < notice_until then
       footer:print(1, 1, warn("▲ " .. notice))
+    elseif waiting(pane) then
+      footer:print(1, 1, cross_tag(" agent suggests "), " " .. pane.proposal.text .. "  ", bold("y"), dim(" review  "), bold("n"), dim(" dismiss"))
     elseif not view then
       footer:hints{ { key = "↑↓", label = "choose" }, { key = "enter", label = "open" } }
     elseif view.kind == "candles" or view.kind == "market" then
       footer:hints{ { key = "m", label = "market" }, { key = "[ ]", label = "interval" }, { key = "+ -", label = "zoom" },
-        { key = "← →", label = "crosshair" }, { key = "i", label = "indicators" }, { key = "l", label = "level" }, { key = "h", label = "all keys" } }
+        { key = "← →", label = "crosshair" }, { key = "i", label = "indicators" }, { key = "b s", label = "buy, sell" }, { key = "h", label = "all keys" } }
     elseif view.kind == "news" then
       footer:hints{ { key = "↑↓", label = "choose" }, { key = "enter", label = "preview" }, { key = "o", label = "open in browser" }, { key = "m", label = "markets" }, { key = "v", label = "views" } }
     elseif view.kind == "watchlist" then
@@ -1441,6 +1835,89 @@ rex.block_type{
       return body:print(1, 1, bold(view.markets[1]), "  ", status[1](status[2]))
     end
     DRAW[view.kind](pane, body, view, data)
+  end,
+}
+
+local function show_account(pane, name)
+  pane.state.account, pane.pick = name, 1
+  pane:set_title(name or "Account")
+  if name then send{ op = "account", name = name } end
+  pane:redraw()
+end
+
+rex.block_type{
+  name        = "dev.opentrade.account",
+  title       = "OpenTrade Account",
+  description = "Balances and open orders of one exchange account.",
+  options     = { account = "string?" },
+
+  create = function(pane)
+    panes[pane.id] = pane
+    show_account(pane, pane.state.account or pane.options.account)
+    pane:every(5, function() if pane.state.account then send{ op = "account", name = pane.state.account } end end)
+    keep_connected()
+  end,
+
+  close = close,
+
+  on = {
+    mouse = function(pane, event)
+      if event.kind == "wheel" and event.dy and event.dy ~= 0 then
+        pane.pick = (pane.pick or 1) + (event.dy < 0 and -1 or 1)
+      elseif event.kind == "press" and event.button == "left" and pane.rows and pane.rows[event.y] then
+        pane.pick = pane.rows[event.y]
+      else
+        return
+      end
+      pane:redraw()
+    end,
+  },
+
+  methods = {
+    get = {
+      description = "The account's limits, balances, positions and open orders.",
+      run = function(pane)
+        local look = looks[pane.state.account]
+        if not look then return nil, problem or "no account is showing yet" end
+        return { account = look.account, balances = look.balances, positions = look.positions, orders = look.orders }
+      end,
+    },
+  },
+
+  keys = {
+    a = function(pane)
+      local listed, err = ask{ op = "accounts" }
+      if not listed then return warn_user(err) end
+      local names = {}
+      for i, account in ipairs(listed.accounts) do names[i] = account.name end
+      if #names == 0 then return warn_user("no accounts yet: opentrade account add paper --venue coinbase") end
+      local name = #names == 1 and names[1] or pane:input{ title = "Account: " .. table.concat(names, ", ") }
+      if type(name) == "string" and name ~= "" then show_account(pane, name) end
+    end,
+    x = function(pane)
+      local look = looks[pane.state.account]
+      local order = look and look.orders[pane.pick or 1]
+      if not order then return end
+      local sure = pane:input{ title = string.format("Cancel %s %s %s @ %s? Type yes", order.side, order.size, order.market, order.price) }
+      if type(sure) ~= "string" or sure:lower() ~= "yes" then return end
+      local _, err = ask{ op = "cancel", account = look.account.name, id = order.id }
+      warn_user(err or "cancelled")
+      send{ op = "account", name = look.account.name }
+    end,
+    up = function(pane) pane.pick = (pane.pick or 1) - 1 pane:redraw() end,
+    down = function(pane) pane.pick = (pane.pick or 1) + 1 pane:redraw() end,
+  },
+
+  draw = function(pane, frame)
+    local body, footer = frame:cut_bottom(1)
+    pane.rows = {}
+    if problem then return body:print(1, 1, down("✕ " .. problem)) end
+    if notice and rex.time.monotonic() < notice_until then
+      footer:print(1, 1, warn("▲ " .. notice))
+    else
+      footer:hints{ { key = "a", label = "account" }, { key = "↑↓", label = "choose" }, { key = "x", label = "cancel order" } }
+    end
+    draw_account(pane, body)
   end,
 }
 
