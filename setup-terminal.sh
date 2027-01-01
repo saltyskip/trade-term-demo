@@ -6,7 +6,7 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: ./setup-rex.sh [option]
+Usage: ./setup-terminal.sh [option]
 
 Installs OpenTrade with a pretend-money account and a BTC chart, and opens
 them in Rex. Safe to run again.
@@ -282,7 +282,7 @@ if [ "$mode" = check ]; then
     printf '\nFix the lines marked ✗, then run this again.\n'
     exit 1
   fi
-  printf '\nNothing is in the way. Run ./setup-rex.sh%s to set it up.\n' "${cli_only:+ --cli-only}"
+  printf '\nNothing is in the way. Run ./setup-terminal.sh%s to set it up.\n' "${cli_only:+ --cli-only}"
   exit
 fi
 

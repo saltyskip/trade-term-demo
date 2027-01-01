@@ -1,6 +1,6 @@
 # Tests and builds opentrade for every system it supports. Pushing a tag such as
 # v0.1.0, matching the version in Cargo.toml, also publishes the programs as a
-# release, which is where setup-rex.sh downloads them from.
+# release, which is where setup-terminal.sh downloads them from.
 name: Build
 
 on:
@@ -39,7 +39,7 @@ jobs:
         run: rustup update stable --no-self-update && rustup default stable
       - name: Lint the setup script
         if: runner.os == 'Linux'
-        run: shellcheck setup-rex.sh
+        run: shellcheck setup-terminal.sh
       - name: Test
         run: cargo test --release --locked
       - name: Build
@@ -66,9 +66,9 @@ jobs:
           (cd dist && shasum -a 256 -- *) > "$RUNNER_TEMP/SHA256SUMS"
           export HOME="$RUNNER_TEMP/home" OPENTRADE_DOWNLOADS="file://$RUNNER_TEMP"
           mkdir "$HOME"
-          /bin/bash ./setup-rex.sh --check --cli-only
-          /bin/bash ./setup-rex.sh --cli-only
-          /bin/bash ./setup-rex.sh --uninstall
+          /bin/bash ./setup-terminal.sh --check --cli-only
+          /bin/bash ./setup-terminal.sh --cli-only
+          /bin/bash ./setup-terminal.sh --uninstall
       - uses: actions/upload-artifact@v4
         with:
           name: opentrade-${{ matrix.name }}

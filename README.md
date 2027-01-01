@@ -16,7 +16,7 @@ agent in the folder from a Rex pane, and say:
 
 Or do it yourself, also from a Rex pane:
 
-    ./setup-rex.sh
+    ./setup-terminal.sh
 
 Either way you get a live BTC chart and an account with pretend money. Add
 `--check` to see what it needs without changing anything, or `--uninstall` to undo
@@ -30,7 +30,7 @@ and Windows; Intel Macs have to build it.
 
 Mac and Linux:
 
-    ./setup-rex.sh --cli-only
+    ./setup-terminal.sh --cli-only
 
 Windows: get `opentrade-windows-x64.zip` from the
 [releases](https://github.com/saltyskip/trade-term-demo/releases), unpack it, and in
@@ -85,7 +85,7 @@ A client that displays views runs `opentrade attach`, one process for all of the
 
 ## Rex block
 
-`setup-rex.sh` does this for you. By hand, link this repo's `rex` folder into the
+`setup-terminal.sh` does this for you. By hand, link this repo's `rex` folder into the
 Rex config folder:
 
     ln -s "$PWD/rex" ~/.config/rex/opentrade

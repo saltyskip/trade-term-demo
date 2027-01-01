@@ -8,18 +8,18 @@ saved views; the `opentrade` command and the Rex panes are its clients. See
 
 When asked to install or set up OpenTrade:
 
-1. Run `./setup-rex.sh --check`. It changes nothing and says what is missing.
+1. Run `./setup-terminal.sh --check`. It changes nothing and says what is missing.
 2. If something is missing, pass on the fix it prints. Restarting the Rex server
    ends every running program, maybe including you, so leave that to the user.
 3. Say what setup will change: it installs `~/.cargo/bin/opentrade`, starts a
    background daemon, adds a pretend-money account and a BTC chart, and adds one
    line to `~/.config/rex/init.lua` after saving a copy.
-4. Run `./setup-rex.sh`. If it has to build, allow ten minutes.
+4. Run `./setup-terminal.sh`. If it has to build, allow ten minutes.
 5. Check with `~/.cargo/bin/opentrade quote BTC`, then tell them `h` in the chart
    lists its keys.
 
-Without Rex, or on Linux, use `./setup-rex.sh --cli-only`. On Windows, follow
-the README. `./setup-rex.sh --uninstall` undoes the setup.
+Without Rex, or on Linux, use `./setup-terminal.sh --cli-only`. On Windows, follow
+the README. `./setup-terminal.sh --uninstall` undoes the setup.
 
 ## Money and keys
 
@@ -41,7 +41,7 @@ the README. `./setup-rex.sh --uninstall` undoes the setup.
   build on macOS, Linux and Windows.
 - Every order goes through `place` in `src/trading.rs`, where limits are enforced.
   Don't add a way around it.
-- `setup-rex.sh` must work in bash 3.2, which is what macOS has.
+- `setup-terminal.sh` must work in bash 3.2, which is what macOS has.
 
 To release, set the version in `Cargo.toml`, run `cargo check` to update
 `Cargo.lock`, and once that is merged, push a tag such as `v0.1.0`.
