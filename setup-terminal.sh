@@ -15,19 +15,22 @@ panes need Rex. Safe to run again.
   --check        say what is ready and what is missing, and change nothing
   --cli-only     install just the command, even in Rex
   --from-source  build with Rust, even if there is a download for this computer
+  --pixel-chart  also build the pixel chart experiment, which needs Rust and a
+                 terminal with the Kitty graphics protocol, such as Rex
   --uninstall    take out the program and the Rex plugin; keeps your accounts
                  and views in ~/.opentrade
   --help         show this
 EOF
 }
 
-mode=install cli_only='' from_source=''
+mode=install cli_only='' from_source='' pixel=''
 for argument in "$@"; do
   case "$argument" in
     --check) mode=check ;;
     --uninstall) mode=uninstall ;;
     --cli-only) cli_only=1 ;;
     --from-source) from_source=1 ;;
+    --pixel-chart) pixel=1 ;;
     -h | --help) usage; exit ;;
     *) usage >&2; exit 2 ;;
   esac
@@ -39,6 +42,9 @@ link="$config/opentrade"
 init="$config/init.lua"
 # The panes look for it here.
 opentrade="$HOME/.cargo/bin/opentrade"
+pixel_chart="$HOME/.cargo/bin/pixel-chart"
+# The panes this opened last time, so that a run again replaces them and leaves the user's own.
+panes="$HOME/.opentrade/setup-panes"
 plugin='rex.plugin{ name = "opentrade", module = "opentrade.blocks" }'
 version="$(sed -n 's/^version = "\(.*\)"$/\1/p' "$repo/Cargo.toml" | head -1)"
 downloads="${OPENTRADE_DOWNLOADS:-https://github.com/saltyskip/trade-term-demo/releases/download/v$version}"
@@ -198,6 +204,7 @@ download() {
 }
 
 build() { cargo install --locked --force --path "$repo" --root "$HOME/.cargo"; }
+build_pixel_chart() { cargo install --locked --force --path "$repo/experiments/pixel-chart" --root "$HOME/.cargo"; }
 
 restart() {
   if running; then
@@ -247,8 +254,29 @@ wait_for_plugin() {
   return 1
 }
 
+close_panes() {
+  [ -f "$panes" ] || return 0
+  local pane
+  while IFS= read -r pane; do
+    # One the user closed already is fine.
+    [ -z "$pane" ] || rex block close "$pane" >/dev/null 2>&1 || true
+  done <"$panes"
+  rm -f "$panes"
+}
+
+# The pixel chart, when it was built, takes the place of the text chart.
 open_panes() {
-  rex block new dev.opentrade.view '{"view":"btc"}' && rex block new dev.opentrade.account '{"account":"hl"}'
+  local pane
+  close_panes
+  mkdir -p "$(dirname "$panes")"
+  if [ -n "$pixel_ready" ]; then
+    pane="$(rex split -- "$pixel_chart" btc)" || return
+  else
+    pane="$(rex block new dev.opentrade.view '{"view":"btc"}')" || return
+  fi
+  echo "$pane" >>"$panes"
+  pane="$(rex block new dev.opentrade.account '{"account":"hl"}')" || return
+  echo "$pane" >>"$panes"
 }
 
 # The three things this can do -----------------------------------------------------
@@ -284,6 +312,15 @@ if [ "$mode" = check ]; then
   if [ -z "$cli_only" ]; then
     if has_plugin; then ok "the plugin is in $init"; else note "setup will add one line to $init, and keep a copy of the old file"; fi
   fi
+  if [ -n "$pixel" ]; then
+    if command -v cargo >/dev/null; then
+      ok "Rust is here to build the pixel chart with"
+    else
+      bad "the pixel chart needs Rust to build, and it is not installed"
+      echo "    Get Rust from https://rustup.rs, or leave out --pixel-chart"
+      missing=1
+    fi
+  fi
   if [ -n "$missing" ]; then
     printf '\nFix the lines marked ✗, then run this again.\n'
     exit 1
@@ -295,6 +332,7 @@ fi
 if [ "$mode" = uninstall ]; then
   printf '\n%sRemoving OpenTrade%s\n\n' "$bold" "$reset"
   if running; then "$opentrade" stop >/dev/null; ok "stopped the daemon"; fi
+  if [ -f "$panes" ] && command -v rex >/dev/null; then close_panes; ok "closed the panes setup opened"; fi
   remove_line
   if has_plugin; then note "$init still mentions opentrade.blocks; take that out yourself"; fi
   if [ -L "$link" ] && [ "$(readlink "$link")" = "$repo/rex" ]; then rm "$link"; ok "removed $link"; fi
@@ -303,6 +341,11 @@ if [ "$mode" = uninstall ]; then
     cargo uninstall --root "$HOME/.cargo" opentrade >/dev/null 2>&1 || true
     rm -f "$opentrade"
     ok "removed $opentrade"
+  fi
+  if [ -e "$pixel_chart" ]; then
+    cargo uninstall --root "$HOME/.cargo" pixel-chart >/dev/null 2>&1 || true
+    rm -f "$pixel_chart"
+    ok "removed $pixel_chart"
   fi
   printf '\nYour accounts and views are still in ~/.opentrade. Stored API keys are too, or in the\nKeychain on a Mac; to forget those, run "opentrade account rm NAME" before uninstalling.\n'
   exit
@@ -355,8 +398,22 @@ else
   ok "BTC chart"
 fi
 
+# An extra, so a failure here leaves the rest of the setup in place.
+pixel_ready=''
+if [ -n "$pixel" ]; then
+  if ! command -v cargo >/dev/null; then
+    note "the pixel chart needs Rust to build; get it from https://rustup.rs, then run this again"
+  elif quietly "Building the pixel chart, which takes a few minutes the first time" build_pixel_chart; then
+    ok "Pixel chart"
+    pixel_ready=1
+  else
+    note "the pixel chart did not build; the lines above say why, and the rest is set up"
+  fi
+fi
+
 if [ -n "$cli_only" ]; then
   printf '\n%sDone.%s Try:\n\n  opentrade quote BTC\n  opentrade buy BTC --usd 50 --preview\n  opentrade --help\n' "$bold" "$reset"
+  [ -z "$pixel_ready" ] || printf '  pixel-chart btc   (needs a terminal with the Kitty graphics protocol)\n'
   # shellcheck disable=SC2016  # for the user to paste
   [ -n "$on_path" ] || printf '\nFirst add it to your PATH:  export PATH="$HOME/.cargo/bin:$PATH"\n'
   # Again, because a build can scroll the first one away.
@@ -374,5 +431,9 @@ ok "Rex plugin"
 quietly "Opening the panes" open_panes || die "Rex $rex_version could not open a pane" "The panes were written for 1.1.0-preview.3."
 ok "Panes open"
 
-printf '\n%sDone.%s In the chart, press:\n\n  h  all keys\n  b  buy\n  s  sell\n' "$bold" "$reset"
+if [ -n "$pixel_ready" ]; then
+  printf '\n%sDone.%s In the pixel chart, drag to pan and scroll to zoom, or press:\n\n  [ ]  interval\n  0    back to live\n  q    quit\n' "$bold" "$reset"
+else
+  printf '\n%sDone.%s In the chart, press:\n\n  h  all keys\n  b  buy\n  s  sell\n' "$bold" "$reset"
+fi
 [ -z "$paper" ] || printf '\nThe account hl uses pretend money and is not connected to an exchange.\n'

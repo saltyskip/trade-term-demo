@@ -120,6 +120,10 @@ tried in Rex.
     cd experiments/pixel-chart
     cargo run --release -- eth
 
+Or run `./setup-terminal.sh --pixel-chart`, which needs Rust. It installs
+`~/.cargo/bin/pixel-chart`, and in Rex it opens in place of the text chart.
+`--uninstall` removes it too.
+
 Drag to pan, scroll to zoom, drag an axis to stretch it, `[ ]` for the interval,
 `g` for the book's price step, `0` for live, `q` to quit. Its candle geometry
 follows TradingView's [Lightweight Charts](https://github.com/tradingview/lightweight-charts)
