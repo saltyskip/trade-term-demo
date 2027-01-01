@@ -21,6 +21,8 @@ enum Event {
     Input(Vec<u8>),
     Data(Value),
     Lost,
+    /// The terminal has gone, as when its pane is closed.
+    Closed,
 }
 
 const INTERVALS: [(&str, i64); 6] =
@@ -722,6 +724,7 @@ impl App {
                     }
                     Ok(Event::Data(message)) => self.data(message),
                     Ok(Event::Lost) => (self.lost, self.dirty) = (true, true),
+                    Ok(Event::Closed) => return Ok(()),
                     Err(RecvTimeoutError::Disconnected) => return Ok(()),
                     Err(RecvTimeoutError::Timeout) => break,
                 }
@@ -815,6 +818,7 @@ fn main() -> Result<(), Fail> {
                 return;
             }
         }
+        let _ = tx.send(Event::Closed);
     });
     let mut app = App {
         view, socket, fonts,

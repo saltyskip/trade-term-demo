@@ -1,0 +1,98 @@
+# Tests and builds opentrade for every system it supports. Pushing a tag such as
+# v0.1.0, matching the version in Cargo.toml, also publishes the programs as a
+# release, which is where setup-terminal.sh downloads them from.
+name: Build
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macos-arm64, os: macos-15 }
+          # An old Ubuntu, so the program runs on other older systems too.
+          - { name: linux-x64, os: ubuntu-22.04 }
+          - { name: linux-arm64, os: ubuntu-22.04-arm }
+          - { name: windows-x64, os: windows-2022 }
+    defaults:
+      run:
+        shell: bash
+    env:
+      # Linux: the OpenSSL that the Hyperliquid SDK uses goes inside the program.
+      OPENSSL_STATIC: 1
+      # Windows: saves installing an assembler.
+      AWS_LC_SYS_PREBUILT_NASM: 1
+    steps:
+      - uses: actions/checkout@v4
+      - name: Update Rust
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: Lint the setup script
+        if: runner.os == 'Linux'
+        run: shellcheck setup-terminal.sh
+      - name: Test
+        run: cargo test --release --locked
+      - name: Build
+        run: cargo build --release --locked
+      - name: Check that it needs no OpenSSL
+        if: runner.os == 'Linux'
+        run: |
+          ldd target/release/opentrade
+          if ldd target/release/opentrade | grep -E 'libssl|libcrypto'; then exit 1; fi
+      - name: Package
+        run: |
+          mkdir dist
+          if [ "$RUNNER_OS" = Windows ]; then
+            7z a dist/opentrade-${{ matrix.name }}.zip ./target/release/opentrade.exe
+          else
+            tar -czf dist/opentrade-${{ matrix.name }}.tar.gz -C target/release opentrade
+          fi
+      # The same download and checks that a user's setup makes. On a Mac, /bin/bash
+      # is the old one that users have. There is no Rex here, so it installs just the
+      # command.
+      - name: Try the setup script
+        if: runner.os != 'Windows'
+        run: |
+          cp dist/* "$RUNNER_TEMP"
+          (cd dist && shasum -a 256 -- *) > "$RUNNER_TEMP/SHA256SUMS"
+          export HOME="$RUNNER_TEMP/home" OPENTRADE_DOWNLOADS="file://$RUNNER_TEMP"
+          mkdir "$HOME"
+          /bin/bash ./setup-terminal.sh --check
+          /bin/bash ./setup-terminal.sh
+          /bin/bash ./setup-terminal.sh --uninstall
+      - uses: actions/upload-artifact@v4
+        with:
+          name: opentrade-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check that the tag matches Cargo.toml
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        run: |
+          (cd dist && sha256sum -- *) > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" dist/* SHA256SUMS --verify-tag --generate-notes

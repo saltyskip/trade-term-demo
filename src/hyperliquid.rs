@@ -1,13 +1,14 @@
 //! Hyperliquid public market data. One task owns one WebSocket and shares it
 //! between every subscriber: N clients on BTC cost one upstream subscription.
 use crate::model::*;
+use crate::venues::{Subscription, Tape};
 use anyhow::{Context, Result, bail, ensure};
 use base64::prelude::*;
 use flate2::read::DeflateDecoder;
 use futures_util::{SinkExt, StreamExt};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -55,25 +56,13 @@ pub struct Hyperliquid {
     grouped: Arc<Mutex<HashMap<u16, mpsc::UnboundedSender<Command>>>>,
 }
 
-/// Recent trades, oldest first.
-#[derive(Clone, Debug, Default)]
-pub struct Tape {
-    pub trades: VecDeque<Trade>,
-    /// How many trades there have ever been, so a reader can tell which are new.
-    pub total: u64,
-}
+/// Sends its command when dropped, which releases a feed.
+struct Release(mpsc::UnboundedSender<Command>, Option<Command>);
 
-/// A live feed. Dropping it releases the upstream subscription.
-pub struct Subscription<T> {
-    pub updates: watch::Receiver<T>,
-    release: Option<Command>,
-    commands: mpsc::UnboundedSender<Command>,
-}
-
-impl<T> Drop for Subscription<T> {
+impl Drop for Release {
     fn drop(&mut self) {
-        if let Some(release) = self.release.take() {
-            let _ = self.commands.send(release);
+        if let Some(command) = self.1.take() {
+            let _ = self.0.send(command);
         }
     }
 }
@@ -91,8 +80,7 @@ impl Hyperliquid {
         self.commands.send(Command::Subscribe(market.into(), tx))?;
         Ok(Subscription {
             updates: rx.await?,
-            release: Some(Command::Release(market.into())),
-            commands: self.commands.clone(),
+            _release: Some(Box::new(Release(self.commands.clone(), Some(Command::Release(market.into()))))),
         })
     }
 
@@ -116,8 +104,7 @@ impl Hyperliquid {
         self.commands.send(Command::SubscribeTrades(market.into(), tx))?;
         Ok(Subscription {
             updates: rx.await?,
-            release: Some(Command::ReleaseTrades(market.into())),
-            commands: self.commands.clone(),
+            _release: Some(Box::new(Release(self.commands.clone(), Some(Command::ReleaseTrades(market.into()))))),
         })
     }
 
@@ -132,8 +119,7 @@ impl Hyperliquid {
         self.commands.send(Command::SubscribeCandles(series.clone(), tx))?;
         Ok(Subscription {
             updates: rx.await?,
-            release: Some(Command::ReleaseCandles(series)),
-            commands: self.commands.clone(),
+            _release: Some(Box::new(Release(self.commands.clone(), Some(Command::ReleaseCandles(series))))),
         })
     }
 
@@ -535,18 +521,7 @@ impl Actor {
                         size: decimal(&trade["sz"]).context("a trade has no size")?,
                         buy: trade["side"] == "B",
                     };
-                    feed.tx.send_if_modified(|tape| {
-                        // Resubscribing replays recent trades.
-                        let is_new = !tape.trades.iter().any(|known| known.id == trade.id);
-                        if is_new {
-                            tape.trades.push_back(trade);
-                            tape.total += 1;
-                            if tape.trades.len() > TRADES_KEPT {
-                                tape.trades.pop_front();
-                            }
-                        }
-                        is_new
-                    });
+                    feed.tx.send_if_modified(|tape| tape.add(trade, TRADES_KEPT));
                 }
             }
             "post" => {
