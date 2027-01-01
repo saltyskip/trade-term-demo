@@ -6,19 +6,61 @@ agents can both read and change. This is a proof of concept: expect rough edges.
 A local financial runtime. One daemon owns the venue connections and state;
 the CLI, agents and Rex blocks are all clients of it.
 
-You need a recent stable [Rust](https://rustup.rs). It has only been tried on
-macOS. The CLI works on its own; the panes need [Rex](https://www.superlogical.com/rex).
+## Set it up
 
-    cargo install --path .
-    opentrade start                # background daemon
+On a Mac with [Rex](https://www.superlogical.com/rex) (Server 1.1, which is in its
+Preview channel for now), clone this repo, open Claude Code or another coding
+agent in the folder from a Rex pane, and say:
+
+> Set up OpenTrade for me.
+
+Or do it yourself, also from a Rex pane:
+
+    ./setup-rex.sh
+
+Either way you get a live BTC chart and an account with pretend money. Add
+`--check` to see what it needs without changing anything, or `--uninstall` to undo
+it. It downloads the program if there is a release for this version, and otherwise
+builds it, which needs [Rust](https://rustup.rs).
+
+### Just the command
+
+The command works without Rex. There are downloads for Apple Silicon Macs, Linux
+and Windows; Intel Macs have to build it.
+
+Mac and Linux:
+
+    ./setup-rex.sh --cli-only
+
+Windows: get `opentrade-windows-x64.zip` from the
+[releases](https://github.com/saltyskip/trade-term-demo/releases), unpack it, and in
+that folder run `.\opentrade start`. Or build it with
+`cargo install --locked --path .`
+
     opentrade quote BTC
     opentrade watch BTC --json     # one JSON object per line, for scripts and agents
     opentrade candles BTC --interval 1h
     opentrade trades BTC
+    opentrade spread BTC           # one asset across exchanges
     opentrade status               # feeds, and how many clients share each
 
-Today it streams public Hyperliquid perpetuals data. There are no accounts,
-keys or orders yet.
+`BTC` is a Hyperliquid perpetual. `binance:BTC-USDT` and `coinbase:BTC-USD` are spot
+markets.
+
+## Accounts and orders
+
+    opentrade account add hl --venue hyperliquid    # paper: pretend money, no key
+    opentrade buy BTC --usd 50                      # shows the order and asks first
+    opentrade balances
+    opentrade close BTC
+
+Accounts are `paper` unless you pass `--mode test`, for an exchange's test system,
+or `--mode live`, for **real money**. One order is at most $100 and a day's orders
+$500, unless you set other limits when you add the account. Live keys that can
+move funds off the exchange are refused.
+
+API keys are kept in the Keychain on a Mac. On Linux and Windows they are in a file
+that is not encrypted, in `~/.opentrade/keys`, closed to other users.
 
 ## Views
 
@@ -43,7 +85,8 @@ A client that displays views runs `opentrade attach`, one process for all of the
 
 ## Rex block
 
-Link this repo's `rex` folder into the Rex config folder:
+`setup-rex.sh` does this for you. By hand, link this repo's `rex` folder into the
+Rex config folder:
 
     ln -s "$PWD/rex" ~/.config/rex/opentrade
 
@@ -82,8 +125,14 @@ follows TradingView's [Lightweight Charts](https://github.com/tradingview/lightw
 ## Layout
 
 - `src/model.rs`: venue-neutral types
-- `src/protocol.rs`: newline-delimited JSON over `~/.opentrade/opentraded.sock`
-- `src/hyperliquid.rs`: the venue connection and its shared feeds
+- `src/protocol.rs`: newline-delimited JSON over `~/.opentrade/opentraded.sock`, or a
+  named pipe on Windows
+- `src/platform.rs`: what differs between macOS, Linux and Windows
+- `src/venues.rs`: which venue a market belongs to
+- `src/hyperliquid.rs`: the Hyperliquid connection and its shared feeds
+- `src/cex.rs`, `src/binance.rs`, `src/coinbase.rs`: the same for spot exchanges
+- `src/trading.rs`, `src/hyperliquid_orders.rs`: accounts, limits and orders
+- `src/vault.rs`: where API keys are kept
 - `src/news.rs`: headlines from public feeds
 - `src/views.rs`: views, saved in `~/.opentrade/views.json`
 - `src/daemon.rs`, `src/main.rs`: the daemon and the CLI
